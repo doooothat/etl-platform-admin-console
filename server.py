@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Local server for the ETL Platform admin console."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+
+ROOT = Path(__file__).resolve().parent
+ETL_PLATFORM_ROOT = Path(os.environ.get("ETL_PLATFORM_ROOT", "/Users/smylere/work/etl-platform"))
+PORT = int(os.environ.get("PORT", "8765"))
+BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+COMPONENT_MATCHES = {
+    "keda": ["keda"],
+    "minio": ["minio"],
+    "kafka": ["kafka"],
+    "vector": ["vector"],
+    "nessie": ["nessie"],
+    "spark": ["spark-operator", "sparkoperator"],
+    "spark-thrift": ["spark-thrift", "thrift"],
+    "hive-metastore": ["hive-metastore", "metastore"],
+    "trino": ["trino"],
+    "flink": ["flink"],
+    "airflow": ["airflow"],
+    "superset": ["superset"],
+    "sample-data": ["airflow"],
+    "monitoring": ["grafana", "prometheus"],
+}
+COMMAND_TARGETS = {
+    "keda": "keda",
+    "minio": "minio",
+    "kafka": "kafka",
+    "vector": "vector",
+    "nessie": "nessie",
+    "spark": "spark",
+    "spark-thrift": "spark",
+    "hive-metastore": "hive-metastore",
+    "trino": "trino",
+    "flink": "flink",
+    "airflow": "airflow",
+    "superset": "superset",
+    "sample-data": "spark",
+    "monitoring": "monitoring",
+}
+ALLOWED_COMMANDS = {"start", "stop", "status"}
+
+
+def run_kubectl(args: list[str], context: str | None) -> subprocess.CompletedProcess[str]:
+    command = ["kubectl"]
+    if context:
+        command.extend(["--context", context])
+    command.extend(args)
+    return subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
+
+
+def run_manage(command_name: str, component_id: str) -> subprocess.CompletedProcess[str]:
+    target = COMMAND_TARGETS.get(component_id)
+    if not target:
+        return subprocess.CompletedProcess([], 2, "", f"Unsupported component: {component_id}")
+
+    command = ["./manage-project.sh", command_name, target]
+    return subprocess.run(
+        command,
+        cwd=str(ETL_PLATFORM_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=360,
+        check=False,
+    )
+
+
+def pod_ready(container_statuses: list[dict]) -> str:
+    ready = sum(1 for status in container_statuses if status.get("ready"))
+    total = len(container_statuses)
+    return f"{ready}/{total}" if total else "0/0"
+
+
+def pod_restarts(container_statuses: list[dict]) -> int:
+    return sum(int(status.get("restartCount", 0)) for status in container_statuses)
+
+
+def pod_row(item: dict) -> dict:
+    statuses = item.get("status", {}).get("containerStatuses", [])
+    return {
+        "name": item.get("metadata", {}).get("name", ""),
+        "phase": item.get("status", {}).get("phase", "Unknown"),
+        "ready": pod_ready(statuses),
+        "restarts": pod_restarts(statuses),
+    }
+
+
+def matches_component(component_id: str, pod_name: str) -> bool:
+    terms = COMPONENT_MATCHES.get(component_id, [component_id])
+    normalized = pod_name.lower()
+    return any(term in normalized for term in terms)
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def send_json(self, status: int, payload: dict) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/components/"):
+            self.handle_api(parsed)
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/components/"):
+            self.handle_api(parsed)
+            return
+        self.send_json(404, {"error": "Unknown API route"})
+
+    def handle_api(self, parsed) -> None:
+        parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+        if len(parts) != 4 or parts[0] != "api" or parts[1] != "components":
+            self.send_json(404, {"error": "Unknown API route"})
+            return
+
+        component_id = parts[2]
+        action = parts[3]
+        query = parse_qs(parsed.query)
+        namespace = query.get("namespace", [""])[0]
+        context = query.get("context", [""])[0] or None
+
+        if action == "command":
+            self.handle_command(component_id)
+            return
+
+        if not namespace:
+            self.send_json(400, {"error": "namespace is required"})
+            return
+
+        if action == "status":
+            self.handle_status(component_id, namespace, context)
+        elif action == "logs":
+            pod = query.get("pod", [""])[0]
+            tail = query.get("tail", ["160"])[0]
+            self.handle_logs(namespace, context, pod, tail)
+        else:
+            self.send_json(404, {"error": "Unknown component action"})
+
+    def read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def handle_command(self, component_id: str) -> None:
+        try:
+            body = self.read_json_body()
+        except json.JSONDecodeError:
+            self.send_json(400, {"error": "Invalid JSON body"})
+            return
+
+        command_name = body.get("command", "")
+        if command_name not in ALLOWED_COMMANDS:
+            self.send_json(400, {"error": "command must be one of: start, stop, status"})
+            return
+
+        if not ETL_PLATFORM_ROOT.joinpath("manage-project.sh").exists():
+            self.send_json(500, {"error": f"manage-project.sh not found at {ETL_PLATFORM_ROOT}"})
+            return
+
+        try:
+            result = run_manage(command_name, component_id)
+        except subprocess.TimeoutExpired as error:
+            self.send_json(504, {"error": f"{command_name} timed out", "stdout": error.stdout or "", "stderr": error.stderr or ""})
+            return
+
+        output = "\n".join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+        self.send_json(
+            200 if result.returncode == 0 else 502,
+            {
+                "component": component_id,
+                "command": command_name,
+                "returnCode": result.returncode,
+                "output": output,
+            },
+        )
+
+    def handle_status(self, component_id: str, namespace: str, context: str | None) -> None:
+        result = run_kubectl(["get", "pods", "-n", namespace, "-o", "json"], context)
+        if result.returncode != 0:
+            self.send_json(502, {"error": result.stderr.strip() or result.stdout.strip()})
+            return
+
+        payload = json.loads(result.stdout)
+        pods = [pod_row(item) for item in payload.get("items", []) if matches_component(component_id, item.get("metadata", {}).get("name", ""))]
+        if not pods and component_id in {"airflow", "superset", "monitoring"}:
+            pods = [pod_row(item) for item in payload.get("items", [])]
+
+        ready = sum(1 for pod in pods if pod["phase"] == "Running" and pod["ready"].split("/")[0] == pod["ready"].split("/")[-1])
+        status = "offline"
+        if pods and ready == len(pods):
+            status = "healthy"
+        elif pods and ready > 0:
+            status = "degraded"
+        elif pods:
+            status = "paused"
+
+        self.send_json(200, {"component": component_id, "namespace": namespace, "status": status, "pods": pods})
+
+    def handle_logs(self, namespace: str, context: str | None, pod: str, tail: str) -> None:
+        if not pod:
+            self.send_json(400, {"error": "pod is required"})
+            return
+
+        tail = tail if tail.isdigit() else "160"
+        result = run_kubectl(["logs", "-n", namespace, pod, "--all-containers=true", f"--tail={tail}"], context)
+        if result.returncode != 0:
+            self.send_json(502, {"error": result.stderr.strip() or result.stdout.strip()})
+            return
+        self.send_json(200, {"pod": pod, "logs": result.stdout})
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+    print(f"Serving status console on http://{BIND_HOST}:{PORT}/index.html")
+    server.serve_forever()

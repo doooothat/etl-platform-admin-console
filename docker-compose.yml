@@ -1,0 +1,19 @@
+services:
+  admin-console:
+    build:
+      context: .
+    container_name: etl-platform-admin-console
+    environment:
+      BIND_HOST: 0.0.0.0
+      PORT: 8765
+      ETL_PLATFORM_ROOT: /workspace/etl-platform
+      KUBECONFIG: /root/.kube/config
+    ports:
+      - "8765:8765"
+    volumes:
+      - ../etl-platform:/workspace/etl-platform
+      - ~/.kube:/host-kube:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "k8s.orb.local:host-gateway"
