@@ -31,15 +31,11 @@ RUN set -eux; \
     rm -rf /tmp/helm.tgz "/tmp/linux-${helm_arch}"
 
 WORKDIR /app
-COPY index.html styles.css app.js server.py README.md docker-entrypoint.sh ./
-RUN chmod +x /app/docker-entrypoint.sh
+COPY index.html styles.css app.js server.py README.md ./
 
 ENV BIND_HOST=0.0.0.0
 ENV PORT=8765
-ENV ETL_PLATFORM_ROOT=/workspace/etl-platform
-ENV KUBECONFIG=/root/.kube/config
 
 EXPOSE 8765
 
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["python", "server.py"]

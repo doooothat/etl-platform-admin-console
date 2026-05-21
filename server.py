@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,9 +13,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 
 ROOT = Path(__file__).resolve().parent
-ETL_PLATFORM_ROOT = Path(os.environ.get("ETL_PLATFORM_ROOT", "/Users/smylere/work/etl-platform"))
+ETL_PLATFORM_ROOT = Path(os.environ.get("ETL_PLATFORM_ROOT", "../etl-platform")).expanduser()
 PORT = int(os.environ.get("PORT", "8765"))
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+KUBE_CONFIG_SOURCE = os.environ.get("KUBE_CONFIG_SOURCE")
+KUBECONFIG = os.environ.get("KUBECONFIG")
+KUBE_CONFIG_REWRITE_LOCAL_API = os.environ.get("KUBE_CONFIG_REWRITE_LOCAL_API", "true")
+KUBE_LOCAL_API_HOST = os.environ.get("KUBE_LOCAL_API_HOST", "k8s.orb.local")
 COMPONENT_MATCHES = {
     "keda": ["keda"],
     "minio": ["minio"],
@@ -50,6 +55,27 @@ COMMAND_TARGETS = {
 ALLOWED_COMMANDS = {"start", "stop", "status"}
 
 
+def prepare_kubeconfig() -> None:
+    if not KUBE_CONFIG_SOURCE or not KUBECONFIG:
+        return
+
+    source = Path(KUBE_CONFIG_SOURCE).joinpath("config")
+    target = Path(KUBECONFIG)
+    if not source.exists():
+        return
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+
+    if KUBE_CONFIG_REWRITE_LOCAL_API != "true":
+        return
+
+    config = target.read_text(encoding="utf-8")
+    config = config.replace("https://127.0.0.1:", f"https://{KUBE_LOCAL_API_HOST}:")
+    config = config.replace("https://localhost:", f"https://{KUBE_LOCAL_API_HOST}:")
+    target.write_text(config, encoding="utf-8")
+
+
 def run_kubectl(args: list[str], context: str | None) -> subprocess.CompletedProcess[str]:
     command = ["kubectl"]
     if context:
@@ -82,6 +108,11 @@ def pod_ready(container_statuses: list[dict]) -> str:
 
 def pod_restarts(container_statuses: list[dict]) -> int:
     return sum(int(status.get("restartCount", 0)) for status in container_statuses)
+
+
+def pod_is_ready(pod: dict) -> bool:
+    ready, total = pod["ready"].split("/")
+    return pod["phase"] == "Running" and ready == total
 
 
 def pod_row(item: dict) -> dict:
@@ -206,13 +237,16 @@ class Handler(SimpleHTTPRequestHandler):
         if not pods and component_id in {"airflow", "superset", "monitoring"}:
             pods = [pod_row(item) for item in payload.get("items", [])]
 
-        ready = sum(1 for pod in pods if pod["phase"] == "Running" and pod["ready"].split("/")[0] == pod["ready"].split("/")[-1])
+        active_pods = [pod for pod in pods if pod["phase"] != "Succeeded"]
+        ready = sum(1 for pod in active_pods if pod_is_ready(pod))
         status = "offline"
-        if pods and ready == len(pods):
+        if pods and not active_pods:
             status = "healthy"
-        elif pods and ready > 0:
+        elif active_pods and ready == len(active_pods):
+            status = "healthy"
+        elif active_pods and ready > 0:
             status = "degraded"
-        elif pods:
+        elif active_pods:
             status = "paused"
 
         self.send_json(200, {"component": component_id, "namespace": namespace, "status": status, "pods": pods})
@@ -231,6 +265,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    prepare_kubeconfig()
     server = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
     print(f"Serving status console on http://{BIND_HOST}:{PORT}/index.html")
     server.serve_forever()

@@ -4,16 +4,19 @@ services:
       context: .
     container_name: etl-platform-admin-console
     environment:
-      BIND_HOST: 0.0.0.0
-      PORT: 8765
-      ETL_PLATFORM_ROOT: /workspace/etl-platform
-      KUBECONFIG: /root/.kube/config
+      BIND_HOST: ${ADMIN_BIND_HOST:-0.0.0.0}
+      PORT: ${ADMIN_PORT:-8765}
+      ETL_PLATFORM_ROOT: ${ETL_PLATFORM_CONTAINER_PATH:?Set ETL_PLATFORM_CONTAINER_PATH in .env}
+      KUBECONFIG: ${KUBE_CONFIG_CONTAINER_PATH:?Set KUBE_CONFIG_CONTAINER_PATH in .env}
+      KUBE_CONFIG_SOURCE: ${KUBE_CONFIG_CONTAINER_SOURCE:?Set KUBE_CONFIG_CONTAINER_SOURCE in .env}
+      KUBE_CONFIG_REWRITE_LOCAL_API: ${KUBE_CONFIG_REWRITE_LOCAL_API:-true}
+      KUBE_LOCAL_API_HOST: ${KUBE_LOCAL_API_HOST:-k8s.orb.local}
     ports:
-      - "8765:8765"
+      - "${ADMIN_PORT:-8765}:${ADMIN_PORT:-8765}"
     volumes:
-      - ../etl-platform:/workspace/etl-platform
-      - ~/.kube:/host-kube:ro
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${ETL_PLATFORM_HOST_PATH:?Set ETL_PLATFORM_HOST_PATH in .env}:${ETL_PLATFORM_CONTAINER_PATH:?Set ETL_PLATFORM_CONTAINER_PATH in .env}
+      - ${KUBE_CONFIG_HOST_PATH:?Set KUBE_CONFIG_HOST_PATH in .env}:${KUBE_CONFIG_CONTAINER_SOURCE:?Set KUBE_CONFIG_CONTAINER_SOURCE in .env}:ro
+      - ${DOCKER_SOCKET_HOST_PATH:?Set DOCKER_SOCKET_HOST_PATH in .env}:${DOCKER_SOCKET_CONTAINER_PATH:?Set DOCKER_SOCKET_CONTAINER_PATH in .env}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "k8s.orb.local:host-gateway"
+      - "${KUBE_LOCAL_API_HOST:-k8s.orb.local}:host-gateway"
