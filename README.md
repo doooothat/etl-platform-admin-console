@@ -57,10 +57,9 @@ Use this admin console after the main platform repository exists and the local K
 ## Required Environment
 
 - The main `etl-platform` repository must exist on the host.
-- `etl-platform/manage-project.sh` must be present and executable.
 - A local Kubernetes cluster must already be configured for the platform.
 - A kubeconfig must be available to the admin console container.
-- Docker daemon access is required because `manage-project.sh` may build or inspect local images.
+- The platform must already be provisioned by the main repository before this console can safely start components.
 - For OrbStack-style local Kubernetes, kubeconfig API URLs that point at `127.0.0.1` or `localhost` must be rewritten to a container-reachable host such as `k8s.orb.local`.
 
 ## Configuration Model
@@ -89,9 +88,6 @@ KUBE_CONFIG_CONTAINER_SOURCE=<read-only-kubeconfig-directory-inside-container>
 KUBE_CONFIG_CONTAINER_PATH=<writable-kubeconfig-file-inside-container>
 KUBE_CONFIG_REWRITE_LOCAL_API=true
 KUBE_LOCAL_API_HOST=k8s.orb.local
-
-DOCKER_SOCKET_HOST_PATH=<path-to-host-docker-socket>
-DOCKER_SOCKET_CONTAINER_PATH=<path-for-docker-socket-inside-container>
 ```
 
 For a sibling checkout layout, `ETL_PLATFORM_HOST_PATH` commonly points to the neighboring `etl-platform` directory. Keep that choice in `.env`, not in tracked source files.
@@ -100,14 +96,12 @@ These variables are specifically about connecting the admin console to the main 
 
 - `ETL_PLATFORM_HOST_PATH`: the host checkout of `etl-platform`
 - `ETL_PLATFORM_CONTAINER_PATH`: where that checkout is mounted inside the admin container
-- `ETL_PLATFORM_ROOT`: set by Compose from `ETL_PLATFORM_CONTAINER_PATH`; used by `server.py` when it calls `./manage-project.sh`
+- `ETL_PLATFORM_ROOT`: set by Compose from `ETL_PLATFORM_CONTAINER_PATH`; used by `server.py` to read platform manifests and SQL files
 - `KUBE_CONFIG_HOST_PATH`: where the host kubeconfig directory lives
 - `KUBE_CONFIG_CONTAINER_SOURCE`: read-only mount of the host kubeconfig directory
 - `KUBE_CONFIG_CONTAINER_PATH`: writable kubeconfig copy used by `kubectl` in the container
 - `KUBE_CONFIG_REWRITE_LOCAL_API`: whether to rewrite host-local API server addresses for container access
 - `KUBE_LOCAL_API_HOST`: replacement host used for local Kubernetes API access from the container
-- `DOCKER_SOCKET_HOST_PATH`: host Docker socket used by the main platform script
-- `DOCKER_SOCKET_CONTAINER_PATH`: Docker socket path exposed inside the admin container
 
 ## Run With Docker
 
@@ -137,7 +131,6 @@ Docker Compose mounts:
 
 - the main `etl-platform` checkout at the configured container path
 - the host kubeconfig directory at the configured read-only container source path
-- the configured Docker socket so `manage-project.sh` can use Docker when needed
 
 ## Local Debug Mode
 
@@ -157,51 +150,46 @@ Open:
 - The page serves a static UI plus local API from `server.py`.
 - Browser state such as namespaces and global values is stored in `localStorage`.
 - Component status is measured by the server using `kubectl get pods`.
+- Start and stop actions use admin-console's own `kubectl` control adapter instead of calling `etl-platform/manage-project.sh`.
+- The control adapter can scale existing platform workloads, apply selected kubectl-managed manifests such as Kafka, Vector, and Flink, ensure the MinIO `iceberg-data` bucket, and sync MinIO credentials for Nessie.
+- The control adapter does not bootstrap Helm repositories, install CRDs, rebuild local images, run full validation, or replace `manage-project.sh provision`.
 - Completed Job Pods with phase `Succeeded` are shown in detail output but are excluded from health scoring.
 - Status values are `healthy`, `degraded`, `paused`, `offline`, and `unknown`.
-- Component rows are grouped by the `manage-project.sh start` stage order.
+- Component rows are grouped by the main platform startup stage order.
 - Clicking a component row expands an inline detail panel.
 - The detail panel shows namespace, Pod count, ready count, measured status, matching Pods, and recent logs.
 - `상태 조회` refreshes Pod status.
 - `로그 조회` reads recent logs with `kubectl logs --all-containers`.
-- `시작` runs `./manage-project.sh start <component>` inside the mounted platform checkout.
-- `중지` runs `./manage-project.sh stop <component>` after browser confirmation.
-- `stop` delegates to the main platform script and may clean runtime resources according to that script's behavior.
+- `시작` performs a component-specific admin start through `kubectl`.
+- `중지` performs a component-specific admin stop through `kubectl` after browser confirmation.
 
-## Component Command Mapping
+## Component Control Scope
 
-Most console components map directly to `manage-project.sh` component names:
-
-```text
-keda -> keda
-minio -> minio
-kafka -> kafka
-vector -> vector
-nessie -> nessie
-spark -> spark
-hive-metastore -> hive-metastore
-trino -> trino
-flink -> flink
-airflow -> airflow
-superset -> superset
-monitoring -> monitoring
-```
-
-Temporary coarse mappings:
+The admin console intentionally exposes lightweight day-2 local controls only:
 
 ```text
-spark-thrift -> spark
-sample-data -> spark
+keda            scale KEDA deployments
+minio           scale MinIO and ensure iceberg-data bucket
+kafka           apply Kafka manifests and wait for broker/UI
+vector          apply Vector manifest and wait for DaemonSet
+nessie          ensure MinIO bucket/secret and scale Nessie
+spark           scale Spark Operator and Spark Thrift Server
+hive-metastore  scale Hive Metastore
+trino           scale Trino
+flink           sync SQL ConfigMap, apply Flink manifests, submit SQL runner
+airflow         scale Airflow DB/Redis and app deployments
+superset        scale Superset DB/Redis and app deployments
+monitoring      scale Prometheus/Grafana workloads
 ```
 
-Those should become dedicated actions later if the platform script exposes narrower commands.
+These controls assume the main platform has already been deployed. If required images, Helm releases, namespaces, RBAC, CRDs, or chart-managed resources are missing, run the appropriate command in the main `etl-platform` repository first.
+
 
 ## Troubleshooting
 
 If the page loads but status, logs, start, or stop fails, check the platform connection first:
 
 ```bash
-docker compose exec admin-console test -x "$ETL_PLATFORM_ROOT/manage-project.sh"
 docker compose exec admin-console kubectl config current-context
 docker compose exec admin-console kubectl get pods -A
 ```
@@ -214,19 +202,19 @@ If `kubectl` cannot reach the cluster from inside the container, review:
 - `KUBE_CONFIG_REWRITE_LOCAL_API`
 - `KUBE_LOCAL_API_HOST`
 
-If `manage-project.sh` cannot run, review:
+If component start fails because resources or images are missing, review:
 
 - `ETL_PLATFORM_HOST_PATH`
 - `ETL_PLATFORM_CONTAINER_PATH`
 - whether the mounted checkout is the real `etl-platform` repository
-- whether `manage-project.sh doctor` passes in the main platform repository
+- whether `manage-project.sh doctor`, `bootstrap`, `provision`, or `rebuild-images` should be run in the main platform repository
 
 ## Files
 
 - `index.html`: UI shell and templates
 - `styles.css`: responsive console layout
 - `app.js`: browser state, status refresh, detail panels, command calls
-- `server.py`: static server, kubeconfig preparation, and local API for `kubectl` and `manage-project.sh`
-- `Dockerfile`: container image with Python, kubectl, helm, Docker CLI, and shell tools
+- `server.py`: static server, kubeconfig preparation, and local API for admin `kubectl` controls
+- `Dockerfile`: container image with Python, kubectl, helm, and shell tools
 - `docker-compose.yml`: container runtime wired to `.env`
 - `.env.example`: environment variable template for linking this console to `etl-platform`

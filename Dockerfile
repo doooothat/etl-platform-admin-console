@@ -9,7 +9,6 @@ RUN apt-get update \
       bash \
       ca-certificates \
       curl \
-      docker.io \
       gawk \
       jq \
       tar \

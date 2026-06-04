@@ -16,7 +16,6 @@ services:
     volumes:
       - ${ETL_PLATFORM_HOST_PATH:?Set ETL_PLATFORM_HOST_PATH in .env}:${ETL_PLATFORM_CONTAINER_PATH:?Set ETL_PLATFORM_CONTAINER_PATH in .env}
       - ${KUBE_CONFIG_HOST_PATH:?Set KUBE_CONFIG_HOST_PATH in .env}:${KUBE_CONFIG_CONTAINER_SOURCE:?Set KUBE_CONFIG_CONTAINER_SOURCE in .env}:ro
-      - ${DOCKER_SOCKET_HOST_PATH:?Set DOCKER_SOCKET_HOST_PATH in .env}:${DOCKER_SOCKET_CONTAINER_PATH:?Set DOCKER_SOCKET_CONTAINER_PATH in .env}
     extra_hosts:
       - "host.docker.internal:host-gateway"
       - "${KUBE_LOCAL_API_HOST:-k8s.orb.local}:host-gateway"
